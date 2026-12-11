@@ -48,6 +48,7 @@ Salidas:
 
 import arcpy
 import csv
+import json
 import math
 import numpy as np
 
@@ -204,12 +205,9 @@ def _bloques(ras):
         nr = min(TAM_BLOQUE, ras.height - r0)
         for c0 in range(0, ras.width, TAM_BLOQUE):
             nc = min(TAM_BLOQUE, ras.width - c0)
-            # Esquina inferior izquierda del bloque (no el centro de la celda).
-            # Con el centro, RasterToNumPyArray empezaba a leer una columna a la
-            # derecha: se perdía la primera columna del ráster y cada punto
-            # quedaba un píxel a la izquierda del píxel sorteado.
-            ll = arcpy.Point(ext.XMin + c0 * cw,
-                             ext.YMax - (r0 + nr) * ch)
+            # centro de la celda inferior izquierda del bloque
+            ll = arcpy.Point(ext.XMin + (c0 + 0.5) * cw,
+                             ext.YMax - (r0 + nr - 0.5) * ch)
             if nd is not None:
                 arr = arcpy.RasterToNumPyArray(ras, ll, nc, nr, nodata_to_value=nd)
                 valido = arr != nd
@@ -328,6 +326,44 @@ def _muestrear_raster_dist(ras, asignacion, valores, conteo, d, rng):
 # ---------------------------------------------------------------------------
 # Caja de herramientas
 # ---------------------------------------------------------------------------
+# Colores de la simbología de la Fase 1 (se repiten si hay más de 10 clases)
+PALETA_CLASES = [(27, 158, 119), (217, 95, 2), (117, 112, 179), (231, 41, 138),
+                 (102, 166, 30), (230, 171, 2), (166, 118, 29), (31, 120, 180),
+                 (102, 102, 102), (178, 223, 138)]
+
+
+def _simbologia_por_clase(parametro, indice, clases, asign):
+    """Asigna a la capa de salida una simbología de valores únicos por CLASE_MAPA.
+
+    Usa un renderizador JSON (especificación Web Map) con SetParameterSymbology,
+    de modo que no hace falta un archivo .lyrx junto a la caja de herramientas."""
+    infos = []
+    for k, c in enumerate(clases):
+        r, g, b = PALETA_CLASES[k % len(PALETA_CLASES)]
+        infos.append({
+            "value": str(c),
+            "label": "{} ({} puntos)".format(c, asign.get(c, 0)),
+            "symbol": {"type": "esriSMS", "style": "esriSMSCircle",
+                       "color": [r, g, b, 255], "size": 8, "angle": 0,
+                       "xoffset": 0, "yoffset": 0,
+                       "outline": {"type": "esriSLS", "style": "esriSLSSolid",
+                                   "color": [255, 255, 255, 255], "width": 1}}})
+    renderer = {"type": "uniqueValue", "field1": "CLASE_MAPA",
+                "defaultSymbol": None, "defaultLabel": "", "uniqueValueInfos": infos}
+    texto = "JSONRENDERER=" + json.dumps(renderer)
+    try:
+        arcpy.SetParameterSymbology(indice, texto)
+    except Exception:
+        try:
+            parametro.symbology = texto
+        except Exception:
+            arcpy.AddWarning("No se pudo asignar la simbología por clase; "
+                             "puede aplicarla en Simbología > Valores únicos > CLASE_MAPA.")
+            return
+    arcpy.AddMessage("Los puntos se muestran con un color por clase del mapa (campo CLASE_MAPA). "
+                     "Apague esta capa durante la interpretación (Fase 2) para que sea ciega.")
+
+
 class Toolbox(object):
     def __init__(self):
         self.label = "Muestreo Olofsson"
@@ -586,6 +622,14 @@ class DisenoMuestreoEstratificado(object):
                     arcpy.AddWarning("La clase {} solo tiene {} píxeles; se toman todos.".format(
                         c, n_unid[c]))
                     asign[c] = n_unid[c]
+        n_total = sum(asign.values())
+
+        # Precisión esperada con esta asignación
+        var_OA = sum(W[c] ** 2 * U[c] * (1 - U[c]) / (asign[c] - 1)
+                     for c in clases if asign[c] > 1)
+        se_OA_esp = math.sqrt(var_OA)
+        se_U_esp = {c: (math.sqrt(U[c] * (1 - U[c]) / (asign[c] - 1)) if asign[c] > 1 else float("nan"))
+                    for c in clases}
 
         # ---------------- 5. Selección de puntos ----------------
         arcpy.SetProgressorLabel("Seleccionando puntos aleatorios...")
@@ -614,15 +658,6 @@ class DisenoMuestreoEstratificado(object):
                     "puntos con esa distancia mínima; redúzcala.".format(
                         c, asign[c], obtenidos.get(c, 0)))
                 asign[c] = obtenidos.get(c, 0)
-        n_total = sum(asign.values())
-
-        # Precisión esperada con la asignación final (la distancia mínima puede
-        # haber reducido algún nh)
-        var_OA = sum(W[c] ** 2 * U[c] * (1 - U[c]) / (asign[c] - 1)
-                     for c in clases if asign[c] > 1)
-        se_OA_esp = math.sqrt(var_OA)
-        se_U_esp = {c: (math.sqrt(U[c] * (1 - U[c]) / (asign[c] - 1)) if asign[c] > 1 else float("nan"))
-                    for c in clases}
 
         # Orden aleatorio de los IDs para que la interpretación sea ciega
         orden = rng.permutation(len(puntos))
@@ -643,6 +678,9 @@ class DisenoMuestreoEstratificado(object):
                                             "AREA_HA", "NH", "X", "Y"]) as cur:
             for i, (clase, x, y) in enumerate(puntos, start=1):
                 cur.insertRow(((x, y), i, clase, W[clase], area_ha[clase], asign[clase], x, y))
+
+        # Simbología de valores únicos por CLASE_MAPA (un color por clase)
+        _simbologia_por_clase(p[11], 11, clases, asign)
 
         # ---------------- 7. Reporte ----------------
         enc = "{:<14}{:>14}{:>10}{:>8}{:>8}{:>8}{:>12}".format(
